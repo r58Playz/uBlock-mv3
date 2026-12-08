@@ -34,18 +34,17 @@ function uBO_isolatedCode(mainCode) {
     (function isolatedCode(){})();
 
     if ( mainCode ) {
-        let script;
+        const doc = document;
+        const container = doc.createElement('div');
+        const shadowRoot = container.attachShadow({ mode: 'closed' });
         try {
-            const doc = document;
-            script = doc.createElement('script');
+            const script = doc.createElement('script');
             script.appendChild(doc.createTextNode(mainCode));
-            (doc.head || doc.documentElement).appendChild(script);
+            shadowRoot.append(script);
+            (doc.head || doc.documentElement).appendChild(container);
         } catch {
         }
-        if ( script ) {
-            script.remove();
-            script.textContent = '';
-        }
+        container.remove();
     }
 
     return 0;
@@ -198,28 +197,6 @@ export async function start(fn) {
     getContentScripts = fn;
     if ( initialized ) { return; }
 
-    // https://github.com/chrisaljoudi/uBlock/issues/129
-    //  Find out whether content scripts need to be injected
-    //  programmatically. This may be necessary for web pages which
-    //  were loaded before uBO launched.
-    const manifest = browser.runtime.getManifest();
-    const injectDeclarativeContentScripts = tabId => {
-        webext.tabs.executeScript(tabId, {
-            file: 'js/scriptlets/should-inject-contentscript.js'
-        }).then(result => {
-            if ( result?.[0] !== true ) { return; }
-            for ( const contentScript of manifest.content_scripts ) {
-                for ( const file of contentScript.js ) {
-                    webext.tabs.executeScript(tabId, {
-                        file,
-                        allFrames: contentScript.all_frames,
-                        runAt: contentScript.run_at,
-                    });
-                }
-            }
-        });
-    };
-
     const tabs = await webext.tabs.query({ url: [ 'http://*/*', 'https://*/*' ] });
     for ( const tab of tabs ) {
         if ( tab.discarded ) { continue; }
@@ -238,7 +215,6 @@ export async function start(fn) {
                 vAPI.injectIsolatedFunc(id, "all", initCommChannel, [ entry.bcSecret ]);
             }
         }
-        injectDeclarativeContentScripts(id);
     }
 
     browser.webNavigation.onBeforeNavigate.addListener(onBeforeNavigate);
