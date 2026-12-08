@@ -13,7 +13,7 @@ class HTMLDocument {
 globalThis.requestIdleCallback = function (cb) {
 	var start = Date.now();
 	return setTimeout(function () {
-		cb({
+		cb?.({
 			didTimeout: false,
 			timeRemaining: function () {
 				return Math.max(0, 50 - (Date.now() - start));
@@ -49,8 +49,8 @@ chrome.tabs.executeScript = (id, details, cb) => {
 	else if (details.allFrames) target.allFrames = true;
 
 	let injectImmediately = details.runAt === "document_start";
-	let callback = (r) => cb(Array.isArray(r) ? r.map((x) => x && x.result) : r);
-	let failed = () => cb(undefined);
+	let callback = (r) => cb?.(Array.isArray(r) ? r.map((x) => x && x.result) : r);
+	let failed = () => cb?.(undefined);
 
 	if (details.file && typeof details.file === "string") {
 		chrome.scripting
@@ -80,7 +80,7 @@ chrome.tabs.insertCSS = (id, details, cb) => {
 			css: details.code,
 			origin: details.cssOrigin.toUpperCase(),
 		})
-		.then(cb, () => cb());
+		.then(cb, () => cb?.());
 };
 chrome.tabs.removeCSS = (id, details, cb) => {
 	let target = { tabId: id };
@@ -93,7 +93,7 @@ chrome.tabs.removeCSS = (id, details, cb) => {
 			css: details.code,
 			origin: details.cssOrigin.toUpperCase(),
 		})
-		.then(cb, () => cb());
+		.then(cb, () => cb?.());
 };
 
 self.browser = self.chrome;

@@ -95,16 +95,24 @@ const initializeTabs = async ( ) => {
     //  Inject content scripts programmatically. This may be necessary for web
     //  pages which were loaded before uBO launched.
     const manifest = browser.runtime.getManifest();
+    // uBO-mv3: initializeTabs() runs on every service worker start, not only
+    //  at extension launch, so content scripts may already be live in the
+    //  tab's isolated world. Ask the tab first to avoid double injection.
     const injectDeclarativeContentScripts = tabId => {
-        for ( const contentScript of manifest.content_scripts ) {
-            for ( const file of contentScript.js ) {
-                browser.tabs.executeScript(tabId, {
-                    file,
-                    allFrames: contentScript.all_frames,
-                    runAt: contentScript.run_at,
-                });
+        browser.tabs.executeScript(tabId, {
+            file: '/js/scriptlets/should-inject-contentscript.js',
+        }, result => {
+            if ( result?.[0] !== true ) { return; }
+            for ( const contentScript of manifest.content_scripts ) {
+                for ( const file of contentScript.js ) {
+                    browser.tabs.executeScript(tabId, {
+                        file,
+                        allFrames: contentScript.all_frames,
+                        runAt: contentScript.run_at,
+                    });
+                }
             }
-        }
+        });
     };
     await scriptletFilteringEngine.start();
     const tabs = await vAPI.tabs.query({ url: '<all_urls>' });

@@ -851,7 +851,8 @@ if ( webext.browserAction instanceof Object ) {
         if ( tabId === 0 ) { return; }
 
         const tab = await vAPI.tabs.get(tabId);
-        if ( tab === null ) { return; }
+		// uBO-mv3: skip tabs with invalid tabIds to reduce error spam
+        if ( tab === null || tab.id < 0 ) { return; }
 
         const hasUnprocessedRequest = vAPI.net && vAPI.net.hasUnprocessedRequest(tabId);
         const { parts, state } = details;
