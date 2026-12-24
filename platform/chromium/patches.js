@@ -1,14 +1,27 @@
 // dom polyfills
-class HTMLDocument {
-	currentScript = {
+globalThis.window = globalThis;
+// upstream reads the window's `name` in storage.js
+globalThis.name = "";
+globalThis.Element = class {};
+// no prototype, so that upstream's `document instanceof Object` checks for DOM
+// availability fail as they should
+globalThis.document = Object.assign(Object.create(null), {
+	currentScript: {
 		src: chrome.runtime.getURL("/js/background.sw.js"),
-	};
-	title = "uBlock Origin Background Page";
+	},
+	title: "uBlock Origin Background Page",
+});
+// only used to detect native `:has()`, which minimum_chrome_version guarantees
+globalThis.CSS = { supports: () => true };
 
-	createElement(type) {
-		throw new TypeError("HTMLDocument.createElement is not implemented");
-	}
-}
+// stands in for vapi.js, which is about pages and content scripts
+globalThis.browser = chrome;
+globalThis.vAPI = { uBO: true };
+
+// used to batch work. there are no frames here, so just approximate one
+globalThis.requestAnimationFrame = (cb) =>
+	setTimeout(() => cb(performance.now()), 16);
+globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
 
 globalThis.requestIdleCallback = function (cb) {
 	var start = Date.now();
@@ -25,22 +38,16 @@ globalThis.cancelIdleCallback = function (id) {
 	clearTimeout(id);
 };
 
-globalThis.HTMLDocument = HTMLDocument;
-globalThis.Element = class {};
-globalThis.document = new HTMLDocument();
-globalThis.window = globalThis;
+// user scripts have no vAPI. provide the one method scriptlets use to reach the
+// logger, see onUserScriptMessage below
+const USER_SCRIPT_VAPI = `self.vAPI ??= { messaging: { send(channel, msg) {
+	chrome.runtime.sendMessage({ channel, msg }).catch(() => {});
+} } };
+`;
 
-// browserAction
-chrome.browserAction = chrome.action;
-let oldSetIcon = chrome.browserAction.setIcon;
-chrome.browserAction.setIcon = (...args) => {
-	if (args[0].path) {
-		args[0].path = Object.fromEntries(
-			Object.entries(args[0].path).map(([a, b]) => [a, "/" + b])
-		);
-	}
-	oldSetIcon(...args);
-};
+// these talk to scriptlets through a global, so must run in the same world
+const isUserScriptFile = (file) =>
+	file.startsWith("/js/scriptlets/scriptlet-loglevel-");
 
 // scripting/css
 chrome.tabs.executeScript = (id, details, cb) => {
@@ -52,7 +59,11 @@ chrome.tabs.executeScript = (id, details, cb) => {
 	let callback = (r) => cb?.(Array.isArray(r) ? r.map((x) => x && x.result) : r);
 	let failed = () => cb?.(undefined);
 
-	if (details.file && typeof details.file === "string") {
+	if (details.file && isUserScriptFile(details.file)) {
+		chrome.userScripts
+			.execute({ target, js: [{ file: details.file }], injectImmediately })
+			.then(callback, failed);
+	} else if (details.file && typeof details.file === "string") {
 		chrome.scripting
 			.executeScript({ target, files: [details.file], injectImmediately })
 			.then(callback, failed);
@@ -60,7 +71,7 @@ chrome.tabs.executeScript = (id, details, cb) => {
 		chrome.userScripts
 			.execute({
 				target,
-				js: [{ code: details.code }],
+				js: [{ code: USER_SCRIPT_VAPI + details.code }],
 				injectImmediately,
 			})
 			.then(callback, failed);
@@ -96,8 +107,6 @@ chrome.tabs.removeCSS = (id, details, cb) => {
 		.then(cb, () => cb?.());
 };
 
-self.browser = self.chrome;
-
 // keepalive. works because chrome treats this as a browser-side function call
 // and pushes keepalive for it. cheaper than offscreen document which is
 // guaranteed to work
@@ -130,12 +139,17 @@ globalThis.__ubo_preinit = async () => {
 	await getSelfPromise;
 
 	while (!checkUserScripts()) {
-		chrome.browserAction.setBadgeText({ text: "!" });
-		chrome.browserAction.setBadgeBackgroundColor({
+		chrome.action.setBadgeText({ text: "!" });
+		chrome.action.setBadgeBackgroundColor({
 			color: "#FC0",
 		});
 		await new Promise((r) => setTimeout(r, 1000 * 5));
 	}
 	await chrome.userScripts.configureWorld({ csp: "", messaging: true });
+	chrome.runtime.onUserScriptMessage.addListener((request, sender) => {
+		if (request?.channel !== "contentscript") return;
+		if (request.msg?.what !== "messageToLogger") return;
+		vAPI.messaging.onDispatch(request, sender);
+	});
 	globalThis.__ubo_hasUserScripts = true;
 };

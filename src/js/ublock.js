@@ -19,6 +19,8 @@
     Home: https://github.com/gorhill/uBlock
 */
 
+import * as frameManager from './vapi-contexts.js';
+
 import {
     broadcast,
     filteringBehaviorChanged,
@@ -46,11 +48,11 @@ import µb from './background.js';
 
 µb.isTrustedSite = function(url) {
     return this.trustedSites.isTrusted(url);
-}
+};
 
 µb.isNotTrustedSite = function(url) {
     return this.trustedSites.isTrusted(url) === false;
-}
+};
 
 µb.toggleTrustedStatus = function(url, scope, state) {
     const r = µb.trustedSites.toggle(url, scope, state);
@@ -58,7 +60,7 @@ import µb from './background.js';
     µb.saveWhitelist();
     filteringBehaviorChanged({ hostname: hostnameFromURI(url) });
     return r;
-}
+};
 
 /******************************************************************************/
 
@@ -106,6 +108,7 @@ import µb from './background.js';
         if ( value === true ) {
             us.popupPanelSections |= 0b11111;
         }
+        filteringBehaviorChanged();
         break;
     case 'autoUpdate':
         this.scheduleAssetUpdater({ updateDelay: value ? 2000 : 0 });
@@ -199,7 +202,7 @@ import µb from './background.js';
     targetElement,
     zap = false,
 ) {
-    if ( vAPI.isBehindTheSceneTabId(tabId) ) { return; }
+    if ( tabId === frameManager.TAB_ID_NONE ) { return; }
 
     this.epickerArgs.target = targetElement || '';
     this.epickerArgs.zap = zap;
@@ -207,7 +210,7 @@ import µb from './background.js';
     // https://github.com/uBlockOrigin/uBlock-issues/issues/40
     //   The element picker needs this library
     if ( zap !== true ) {
-        vAPI.tabs.executeScript(tabId, {
+        await vAPI.tabs.executeScript(tabId, {
             file: '/lib/diff/swatinem_diff.js',
             runAt: 'document_end',
         });

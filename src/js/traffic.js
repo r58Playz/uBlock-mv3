@@ -24,6 +24,7 @@
 /******************************************************************************/
 
 import * as fc from  './filtering-context.js';
+import * as frameManager from './vapi-contexts.js';
 import * as sfp from './static-filtering-parser.js';
 import {
     sessionFirewall,
@@ -34,14 +35,14 @@ import htmlFilteringEngine from './html-filtering.js';
 import httpheaderFilteringEngine from './httpheader-filtering.js';
 import { isNetworkURI } from './uri-utils.js';
 import logger from './logger.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
+import { onBroadcast } from './broadcast.js';
 import textEncode from './text-encode.js';
 import µb from './background.js';
 
 /******************************************************************************/
 
 // For platform-specific behavior.
-const isGecko = vAPI.webextFlavor.isGecko;
+const isGecko = vAPI.isGecko;
 
 /******************************************************************************/
 
@@ -73,12 +74,14 @@ function onBeforeRequest(details) {
     // Lookup the page store associated with this tab id.
     let pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore === null ) {
-        const tabContext = µb.tabContextManager.mustLookup(tabId);
-        if ( tabContext.tabId < 0 ) {
+        const url = frameManager.getTopURL(tabId);
+        if ( Boolean(url) === false ) {
             return onBeforeBehindTheSceneRequest(fctxt);
         }
-        vAPI.tabs.onNavigation({ tabId, frameId: 0, url: tabContext.rawURL });
-        pageStore = µb.pageStoreFromTabId(tabId);
+        pageStore = µb.bindTabToPageStore(tabId, 'beforeRequest');
+        if ( pageStore === null ) {
+            return onBeforeBehindTheSceneRequest(fctxt);
+        }
     }
 
     const result = pageStore.filterRequest(fctxt);
@@ -108,13 +111,13 @@ function onBeforeRequest(details) {
         details.parentFrameId !== -1 &&
         details.aliasURL === undefined
     ) {
-        pageStore.setFrameURL(details);
+        frameManager.addFrame(details);
     }
 
     if ( result === 2 ) {
         return { cancel: false };
     }
-};
+}
 
 /******************************************************************************/
 
@@ -171,8 +174,7 @@ function onBeforeRootFrameRequest(fctxt) {
     }
 
     const pageStore = µb.bindTabToPageStore(fctxt.tabId, 'beforeRequest');
-    if ( pageStore !== null ) {
-        pageStore.journalAddRootFrame('uncommitted', requestURL);
+    if ( pageStore ) {
         pageStore.journalAddRequest(fctxt, result);
     }
 
@@ -182,7 +184,7 @@ function onBeforeRootFrameRequest(fctxt) {
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/760
     //   Redirect non-blocked request?
-    if ( trusted === false && pageStore !== null ) {
+    if ( trusted === false && pageStore ) {
         if ( result !== 1 ) {
             pageStore.redirectNonBlockedRequest(fctxt);
         } else {
@@ -213,7 +215,9 @@ function onBeforeRootFrameRequest(fctxt) {
     let reason = logData.reason;
 
     // Find out the URL navigated to should the document not be strict-blocked
-    pageStore.skipMainDocument(fctxt, false);
+    if ( pageStore ) {
+        pageStore.skipMainDocument(fctxt, false);
+    }
 
     if ( reason === undefined && Array.isArray(fctxt.filter) ) {
         const filter = fctxt.filter.find(a => a.reason !== undefined);
@@ -268,7 +272,7 @@ function onBeforeRootFrameRequest(fctxt) {
 // --------+--------+--------+--------+--------+--------+
 
 function shouldStrictBlock(fctxt, loggerEnabled) {
-    const snfe = staticNetFilteringEngine;
+    const snfe = µb.staticNetFilteringEngine;
 
     // Explicit filtering: `document` option
     const rs = snfe.matchRequest(fctxt, 0b0011);
@@ -380,10 +384,10 @@ function onBeforeBehindTheSceneRequest(fctxt) {
     //   Not especially elegant but for now this accomplishes the purpose of
     //   not dealing with network requests fired from a synthetic scope,
     //   that is unless advanced user mode is enabled.
-
+    const tabOrigin = fctxt.getTabOrigin();
     if (
-        fctxt.tabOrigin.endsWith('-scheme') === false &&
-        isNetworkURI(fctxt.tabOrigin) ||
+        tabOrigin.endsWith('-scheme') === false &&
+        isNetworkURI(tabOrigin) ||
         µb.userSettings.advancedUserEnabled ||
         fctxt.itype === fctxt.CSP_REPORT
     ) {
@@ -540,7 +544,7 @@ function onHeadersReceived(details) {
         const jobs = [];
         // `replace=` filter option
         const replaceDirectives =
-            staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'replace');
+            µb.staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'replace');
         if ( replaceDirectives ) {
             jobs.push({
                 fn: textResponseFilterer,
@@ -1059,7 +1063,7 @@ function injectCSP(fctxt, pageStore, responseHeaders) {
 
     fctxt.type = requestType;
     const staticDirectives =
-        staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
+        µb.staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
     if ( staticDirectives !== undefined ) {
         for ( const directive of staticDirectives ) {
             if ( directive.result !== 1 ) { continue; }
@@ -1139,7 +1143,7 @@ function injectCSP(fctxt, pageStore, responseHeaders) {
 
 function injectPP(fctxt, pageStore, responseHeaders) {
     const permissions = [];
-    const directives = staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'permissions');
+    const directives = µb.staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'permissions');
     if ( directives !== undefined ) {
         for ( const directive of directives ) {
             if ( directive.result !== 1 ) { continue; }
@@ -1155,7 +1159,7 @@ function injectPP(fctxt, pageStore, responseHeaders) {
 
     if ( permissions.length === 0 ) { return; }
 
-    µb.updateToolbarIcon(fctxt.tabId, 0x02);
+    µb.updateToolbarIcon(fctxt.tabId, 0b0010);
 
     responseHeaders.push({
         name: 'permissions-policy',
@@ -1298,31 +1302,52 @@ onResponseStarted.start = function() {
 
 const requestHeadersManager = {
     requests: new Map(),
+    listenedURLs: '',
     start() {
+        this.update();
+        onBroadcast(msg => {
+            if ( msg.what !== 'filteringBehaviorChanged' ) { return; }
+            this.update();
+        });
+    },
+    // https://github.com/uBlockOrigin/uBlock-issues/issues/4244
+    //   Collect request headers only for hostnames targeted by
+    //   `requestheader=` filters.
+    update() {
+        const { requestHeaderHostnames } = µb.staticNetFilteringEngine;
+        const hostnames = Array.from(requestHeaderHostnames).sort();
+        const urls = hostnames.includes('*')
+            ? [ 'http://*/*', 'https://*/*' ]
+            : hostnames.flatMap(hn => [ `http://*.${hn}/*`, `https://*.${hn}/*` ]);
+        const listenedURLs = urls.join(' ');
+        if ( listenedURLs === this.listenedURLs ) { return; }
+        this.stop();
+        this.listenedURLs = listenedURLs;
+        if ( urls.length === 0 ) { return; }
         const extraInfoSpec = [ 'requestHeaders' ];
         if ( isGecko !== true ) {
             extraInfoSpec.push('extraHeaders');
         }
-        browser.webRequest.onSendHeaders.addListener(details => {
-            this.requests.set(details.requestId, details.requestHeaders);
-        }, {
-            urls: [ 'http://*/*', 'https://*/*' ]
+        browser.webRequest.onSendHeaders.addListener(this.onSendHeaders, {
+            urls
         }, extraInfoSpec);
-        browser.webRequest.onBeforeRedirect.addListener(details => {
-            this.requests.delete(details.requestId);
-        }, {
-            urls: [ 'http://*/*', 'https://*/*' ]
-        });
-        browser.webRequest.onCompleted.addListener(details => {
-            this.requests.delete(details.requestId);
-        }, {
-            urls: [ 'http://*/*', 'https://*/*' ]
-        });
-        browser.webRequest.onErrorOccurred.addListener(details => {
-            this.requests.delete(details.requestId);
-        }, {
-            urls: [ 'http://*/*', 'https://*/*' ]
-        });
+        browser.webRequest.onBeforeRedirect.addListener(this.onDone, { urls });
+        browser.webRequest.onCompleted.addListener(this.onDone, { urls });
+        browser.webRequest.onErrorOccurred.addListener(this.onDone, { urls });
+    },
+    stop() {
+        browser.webRequest.onSendHeaders.removeListener(this.onSendHeaders);
+        browser.webRequest.onBeforeRedirect.removeListener(this.onDone);
+        browser.webRequest.onCompleted.removeListener(this.onDone);
+        browser.webRequest.onErrorOccurred.removeListener(this.onDone);
+        this.requests.clear();
+    },
+    onSendHeaders(details) {
+        const { requests } = requestHeadersManager;
+        requests.set(details.requestId, details.requestHeaders);
+    },
+    onDone(details) {
+        requestHeadersManager.requests.delete(details.requestId);
     },
     lookup(details) {
         return this.requests.get(details.requestId) || [];
@@ -1339,36 +1364,18 @@ const requestHeadersManager = {
 const webRequest = {
     onBeforeRequest,
 
-    start: (( ) => {
-        vAPI.net = new vAPI.Net();
-        if ( vAPI.Net.canSuspend() ) {
-            vAPI.net.suspend();
-        }
+    start(details = {}) {
+        vAPI.net.setBeforeRequestListener(onBeforeRequest, {
+            discard: details.discard,
+        });
+        vAPI.net.addListener('onHeadersReceived', onHeadersReceived, {
+            urls: [ 'http://*/*', 'https://*/*' ]
+        }, [ 'blocking', 'responseHeaders' ]);
+        onResponseStarted.start();
+        requestHeadersManager.start();
+    },
 
-        return ( ) => {
-            vAPI.net.setSuspendableListener(onBeforeRequest);
-            const headersReceivedSpec = [ 'blocking', 'responseHeaders' ];
-            if ( isGecko !== true ) {
-                headersReceivedSpec.push('extraHeaders');
-            }
-            vAPI.net.addListener('onHeadersReceived', onHeadersReceived, {
-                urls: [ 'http://*/*', 'https://*/*' ]
-            }, headersReceivedSpec);
-            onResponseStarted.start();
-            requestHeadersManager.start();
-            vAPI.defer.once({ sec: µb.hiddenSettings.toolbarWarningTimeout }).then(( ) => {
-                if ( vAPI.net.hasUnprocessedRequest() === false ) { return; }
-                vAPI.net.removeUnprocessedRequest();
-                return vAPI.tabs.getCurrent();
-            }).then(tab => {
-                if ( tab instanceof Object === false ) { return; }
-                µb.updateToolbarIcon(tab.id, 0b0110);
-            });
-            vAPI.net.unsuspend({ all: true });
-        };
-    })(),
-
-    strictBlockBypass: hostname => {
+    strictBlockBypass(hostname) {
         strictBlockBypasser.bypass(hostname);
     },
 };

@@ -178,17 +178,9 @@ vAPI.webextFlavor = {
         soup.add('mobile');
     }
 
-    // [PATCH uBlock-mv3] @SukkaW
-    //
-    // All modern Browsers suppoert `:has()` selector. As for Firefox users:
-    // - Firefox won't even use our fork, they all use native uBO
-    // - Even if they do this this fork, they probably are running Firefox 121+ anyway
-    //
-    // Thus, we can simply skip this check
-    //
-    // if ( CSS.supports('selector(a:has(b))') ) {
+    if ( CSS.supports('selector(a:has(b))') ) {
         soup.add('native_css_has');
-    // }
+    }
 
     const extensionOrigin = browser.runtime.getURL('');
 
@@ -265,27 +257,27 @@ vAPI.closePopup = function() {
 //   Convert into asynchronous access API.
 
 vAPI.localStorage = {
-    clear: function() {
+    clear() {
         vAPI.messaging.send('vapi', {
             what: 'localStorage',
             fn: 'clear',
         });
     },
-    getItemAsync: function(key) {
+    getItemAsync(key) {
         return vAPI.messaging.send('vapi', {
             what: 'localStorage',
             fn: 'getItemAsync',
             args: [ key ],
-        });
+        }).then(v => v ?? null);
     },
-    removeItem: function(key) {
+    removeItem(key) {
         return vAPI.messaging.send('vapi', {
             what: 'localStorage',
             fn: 'removeItem',
             args: [ key ],
         });
     },
-    setItem: function(key, value = undefined) {
+    setItem(key, value = undefined) {
         return vAPI.messaging.send('vapi', {
             what: 'localStorage',
             fn: 'setItem',

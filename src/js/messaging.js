@@ -19,6 +19,7 @@
     Home: https://github.com/gorhill/uBlock
 */
 
+import * as frameManager from './vapi-contexts.js';
 import * as s14e from './s14e-serializer.js';
 import * as sfp from './static-filtering-parser.js';
 
@@ -40,24 +41,24 @@ import {
 
 import cacheStorage from './cachestorage.js';
 import cosmeticFilteringEngine from './cosmetic-filtering.js';
-import { denseBase64 } from './base64-custom.js';
 import { filteringBehaviorChanged } from './broadcast.js';
 import { getTrustedTokens } from './trusted-tokens.js';
 import htmlFilteringEngine from './html-filtering.js';
 import { i18n$ } from './i18n.js';
 import io from './assets.js';
 import logger from './logger.js';
-import lz4Codec from './lz4.js';
 import publicSuffixList from './publicsuffix.js';
 import punycode from '../lib/punycode.js';
 import { redirectEngine } from './redirect-engine.js';
 import scriptletFilteringEngine from './scriptlet-filtering.js';
 import { staticFilteringReverseLookup } from './reverselookup.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
 import webRequest from './traffic.js';
 import µb from './background.js';
-import * as benchmarksModule from "./benchmarks.js";
-import * as staticDnrFilteringModule from "./static-dnr-filtering.js";
+// uBO-mv3: no dynamic import in service workers
+import * as base64Module from './base64-custom.js';
+import * as benchmarksModule from './benchmarks.js';
+import * as lz4Module from './lz4.js';
+import * as staticDnrFilteringModule from './static-dnr-filtering.js';
 
 /******************************************************************************/
 
@@ -70,114 +71,87 @@ import * as staticDnrFilteringModule from "./static-dnr-filtering.js";
 /******************************************************************************/
 /******************************************************************************/
 
+const browser = globalThis.browser ?? globalThis.chrome;
+
 // Default handler
 //      privileged
 
 {
 // >>>>> start of local scope
 
-const clickToLoad = function(request, sender) {
+function clickToLoad(request, sender) {
     const { tabId, frameId } = sender;
     if ( tabId === undefined || frameId === undefined ) { return false; }
     const pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore === null ) { return false; }
     pageStore.clickToLoad(frameId, request.frameURL);
     return true;
-};
+}
 
-const getDomainNames = function(targets) {
+function getDomainNames(targets) {
     return targets.map(target => {
         if ( typeof target !== 'string' ) { return ''; }
         return target.indexOf('/') !== -1
             ? domainFromURI(target) || ''
             : domainFromHostname(target) || target;
     });
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request, sender) {
     switch ( request.what ) {
-    case 'getAssetContent':
-        // https://github.com/chrisaljoudi/uBlock/issues/417
-        io.get(request.url, {
+    case 'getAssetContent': {
+        const result = await io.get(request.url, {
             dontCache: true,
             needSourceURL: true,
-        }).then(result => {
-            result.trustedSource = µb.isTrustedList(result.assetKey);
-            callback(result);
         });
-        return;
-
-    case 'listsFromNetFilter':
-        staticFilteringReverseLookup.fromNetFilter(
-            request.rawFilter
-        ).then(response => {
-            callback(response);
-        });
-        return;
-
-    case 'listsFromCosmeticFilter':
-        staticFilteringReverseLookup.fromExtendedFilter(
-            request
-        ).then(response => {
-            callback(response);
-        });
-        return;
-
-    case 'reloadAllFilters':
-        µb.loadFilterLists().then(( ) => { callback(); });
-        return;
-
-    case 'scriptlet':
-        vAPI.tabs.executeScript(request.tabId, {
-            file: `/js/scriptlets/${request.scriptlet}.js`
-        }).then(result => {
-            callback(result);
-        });
-        return;
-
-    default:
-        break;
+        result.trustedSource = µb.isTrustedList(result.assetKey);
+        return result;
     }
 
-    // Sync
-    let response;
+    case 'listsFromNetFilter':
+        return staticFilteringReverseLookup.fromNetFilter(request.rawFilter);
 
-    switch ( request.what ) {
+    case 'listsFromCosmeticFilter':
+        return staticFilteringReverseLookup.fromExtendedFilter(request);
+
+    case 'reloadAllFilters':
+        await µb.loadFilterLists();
+        return;
+
+    case 'scriptlet': {
+        return vAPI.tabs.executeScript(request.tabId, {
+            file: `/js/scriptlets/${request.scriptlet}.js`
+        });
+    }
+
     case 'applyFilterListSelection':
-        response = µb.applyFilterListSelection(request);
-        break;
+        return µb.applyFilterListSelection(request);
 
     case 'clickToLoad':
-        response = clickToLoad(request, sender);
-        break;
+        return clickToLoad(request, sender);
 
     case 'createUserFilter':
         µb.createUserFilters(request);
         break;
 
     case 'getAppData':
-        response = {
+        return {
             name: self.browser.runtime.getManifest().name,
             version: vAPI.app.version,
             canBenchmark: µb.hiddenSettings.benchmarkDatasetURL !== 'unset',
         };
-        break;
 
     case 'getDomainNames':
-        response = getDomainNames(request.targets);
-        break;
+        return getDomainNames(request.targets);
 
     case 'getTrustedTokens':
-        response = Array.from(getTrustedTokens());
-        break;
+        return Array.from(getTrustedTokens());
 
     case 'getWhitelist':
-        response = {
+        return {
             whitelist: µb.trustedSites.toLines(),
             whitelistDefault: µb.defaultTrustedSiteDirectives,
         };
-        break;
 
     case 'launchElementPicker':
         // Launched from some auxiliary pages, clear context menu coords.
@@ -194,22 +168,20 @@ const onMessage = function(request, sender, callback) {
         break;
 
     case 'readyToFilter':
-        response = µb.readyToFilter;
-        break;
+        return µb.readyToFilter;
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/1954
     //   In case of document-blocked page, navigate to blocked URL instead
     //   of forcing a reload.
     case 'reloadTab': {
-        if ( vAPI.isBehindTheSceneTabId(request.tabId) ) { break; }
+        if ( request.tabId === frameManager.TAB_ID_NONE ) { break; }
         const { tabId, bypassCache, url, select } = request;
-        vAPI.tabs.get(tabId).then(tab => {
-            if ( url && tab && url !== tab.url ) {
-                vAPI.tabs.replace(tabId, url);
-            } else {
-                vAPI.tabs.reload(tabId, bypassCache === true);
-            }
-        });
+        const tab = await vAPI.tabs.get(tabId);
+        if ( url && tab && url !== tab.url ) {
+            vAPI.tabs.replace(tabId, url);
+        } else {
+            vAPI.tabs.reload(tabId, bypassCache === true);
+        }
         if ( select && vAPI.tabs.select ) {
             vAPI.tabs.select(tabId);
         }
@@ -230,17 +202,16 @@ const onMessage = function(request, sender, callback) {
         break;
 
     case 'uiStyles':
-        response = {
+        return {
             uiAccentCustom: µb.userSettings.uiAccentCustom,
             uiAccentCustom0: µb.userSettings.uiAccentCustom0,
             uiAccentStylesheet: µb.uiAccentStylesheet,
             uiStyles: µb.hiddenSettings.uiStyles,
             uiTheme: µb.userSettings.uiTheme,
         };
-        break;
 
-    case 'userSettings':
-        response = µb.changeUserSettings(request.name, request.value);
+    case 'userSettings': {
+        const response = µb.changeUserSettings(request.name, request.value);
         if ( response instanceof Object ) {
             if ( vAPI.net.canUncloakCnames !== true ) {
                 response.cnameUncloakEnabled = undefined;
@@ -248,14 +219,13 @@ const onMessage = function(request, sender, callback) {
             response.canLeakLocalIPAddresses =
                 vAPI.browserSettings.canLeakLocalIPAddresses === true;
         }
-        break;
+        return response;
+    }
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
-
-    callback(response);
-};
+}
 
 vAPI.messaging.setup(onMessage);
 
@@ -272,20 +242,21 @@ vAPI.messaging.setup(onMessage);
 {
 // >>>>> start of local scope
 
-const createCounts = ( ) => {
+function createCounts() {
     return {
         blocked: { any: 0, frame: 0, script: 0 },
         allowed: { any: 0, frame: 0, script: 0 },
     };
-};
+}
 
-const getHostnameDict = function(hostnameDetailsMap, out) {
+function getHostnameDict(hostnameDetailsMap, out) {
     const hnDict = Object.create(null);
     const cnMap = [];
 
     const createDictEntry = (domain, hostname, details) => {
-        if ( details.cname ) {
-            cnMap.push([ details.cname, hostname ]);
+        const cname = vAPI.net.canonicalNameFromHostname(hostname);
+        if ( cname ) {
+            cnMap.push([ cname, hostname ]);
         }
         hnDict[hostname] = { domain, counts: details.counts };
     };
@@ -305,7 +276,7 @@ const getHostnameDict = function(hostnameDetailsMap, out) {
 
     out.hostnameDict = hnDict;
     out.cnameMap = cnMap;
-};
+}
 
 const firewallRuleTypes = [
     '*',
@@ -317,7 +288,7 @@ const firewallRuleTypes = [
     '3p-frame',
 ];
 
-const getFirewallRules = function(src, out) {
+function getFirewallRules(src, out) {
     const ruleset = out.firewallRules = {};
     const df = sessionFirewall;
 
@@ -341,11 +312,12 @@ const getFirewallRules = function(src, out) {
         r = df.lookupRuleData(src, des, '*');
         if ( r !== undefined ) { ruleset[`. ${des} *`] = r; }
     }
-};
+}
 
-const popupDataFromTabId = function(tabId, tabTitle) {
-    const tabContext = µb.tabContextManager.mustLookup(tabId);
-    const rootHostname = tabContext.rootHostname;
+function popupDataFromTabId(tabId, tabTitle) {
+    const topURL = frameManager.getTopURL(tabId) ?? 'https://behind-the-scene/';
+    const normalizedURL = µb.normalizeTabURL(topURL, tabId);
+    const rootHostname = hostnameFromURI(normalizedURL);
     const µbus = µb.userSettings;
     const µbhs = µb.hiddenSettings;
     const r = {
@@ -361,10 +333,10 @@ const popupDataFromTabId = function(tabId, tabTitle) {
         godMode: µbhs.filterAuthorMode,
         isTrustedSite: true,
         userFiltersAreEnabled: µb.userFiltersAreEnabled(),
-        rawURL: tabContext.rawURL,
-        pageURL: tabContext.normalURL,
+        rawURL: topURL,
+        pageURL: normalizedURL,
         pageHostname: rootHostname,
-        pageDomain: tabContext.rootDomain,
+        pageDomain: domainFromHostname(rootHostname),
         popupBlockedCount: 0,
         popupPanelSections: µbus.popupPanelSections,
         popupPanelDisabledSections: µbhs.popupPanelDisabledSections,
@@ -374,8 +346,7 @@ const popupDataFromTabId = function(tabId, tabTitle) {
         tabId,
         tabTitle,
         tooltipsDisabled: µbus.tooltipsDisabled,
-        hasUnprocessedRequest: vAPI.net && vAPI.net.hasUnprocessedRequest(tabId),
-		hasUserScripts: globalThis.__ubo_hasUserScripts,
+        hasUserScripts: globalThis.__ubo_hasUserScripts,
     };
 
     if ( µbhs.uiPopupConfig !== 'unset' ) {
@@ -384,10 +355,12 @@ const popupDataFromTabId = function(tabId, tabTitle) {
 
     const pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore ) {
+        r.pageURL = pageStore.normalURL;
+        r.hasUnprocessedRequest = pageStore.hasUnprocessedRequest;
         r.pageCounts = pageStore.counts;
         r.isTrustedSite = pageStore.isTrusted();
         getHostnameDict(pageStore.getAllHostnameDetails(), r);
-        r.contentLastModified = pageStore.contentLastModified;
+        r.contentToken = pageStore.contentToken;
         getFirewallRules(rootHostname, r);
         r.canElementPicker = isNetworkURI(r.rawURL);
         r.noPopups = sessionSwitches.evaluateZ(
@@ -430,9 +403,9 @@ const popupDataFromTabId = function(tabId, tabTitle) {
         ) === false;
     }
     return r;
-};
+}
 
-const popupDataFromRequest = async function(request) {
+async function popupDataFromRequest(request) {
     if ( request.tabId ) {
         return popupDataFromTabId(request.tabId, '');
     }
@@ -446,9 +419,9 @@ const popupDataFromRequest = async function(request) {
         tabTitle = tab.title || '';
     }
     return popupDataFromTabId(tabId, tabTitle);
-};
+}
 
-const getElementCount = async function(tabId, what) {
+async function getElementCount(tabId, what) {
     const results = await vAPI.tabs.executeScript(tabId, {
         allFrames: true,
         file: `/js/scriptlets/dom-survey-${what}.js`,
@@ -463,9 +436,9 @@ const getElementCount = async function(tabId, what) {
     }
 
     return total;
-};
+}
 
-const launchReporter = async function(request) {
+async function launchReporter(request) {
     const pageStore = µb.pageStoreFromTabId(request.tabId);
     if ( pageStore === null ) { return; }
     if ( pageStore.hasUnprocessedRequest ) {
@@ -510,47 +483,31 @@ const launchReporter = async function(request) {
         supportURL.searchParams.set('shouldUpdateLists', JSON.stringify(shouldUpdateLists));
     }
     return supportURL.href;
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
     case 'getHiddenElementCount':
-        getElementCount(request.tabId, 'elements').then(count => {
-            callback(count);
-        });
-        return;
+        return getElementCount(request.tabId, 'elements');
 
     case 'getScriptCount':
-        getElementCount(request.tabId, 'scripts').then(count => {
-            callback(count);
-        });
-        return;
+        return getElementCount(request.tabId, 'scripts');
 
     case 'getPopupData':
-        popupDataFromRequest(request).then(popupData => {
-            callback(popupData);
-        });
-        return;
+        return popupDataFromRequest(request);
 
-    default:
+    case 'dismissUnprocessedRequest': {
+        const pageStore = µb.pageStoreFromTabId(request.tabId);
+        if ( pageStore === null ) { break; }
+        pageStore.hasUnprocessedRequest = false;
+        µb.updateToolbarIcon(request.tabId, 0b110);
         break;
     }
 
-    // Sync
-    let response;
-
-    switch ( request.what ) {
-    case 'dismissUnprocessedRequest':
-        vAPI.net.removeUnprocessedRequest(request.tabId);
-        µb.updateToolbarIcon(request.tabId, 0b110);
-        break;
-
     case 'hasPopupContentChanged': {
         const pageStore = µb.pageStoreFromTabId(request.tabId);
-        const lastModified = pageStore ? pageStore.contentLastModified : 0;
-        response = lastModified !== request.contentLastModified;
-        break;
+        const contentToken = pageStore?.contentToken ?? 0;
+        return contentToken !== request.contentToken;
     }
 
     case 'launchReporter': {
@@ -578,8 +535,7 @@ const onMessage = function(request, sender, callback) {
             'net'
         );
         µb.updateToolbarIcon(request.tabId, 0b100);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
     case 'saveFirewallRules':
         // TODO: use Set() to message around sets of hostnames
@@ -604,13 +560,11 @@ const onMessage = function(request, sender, callback) {
 
     case 'toggleHostnameSwitch':
         µb.toggleHostnameSwitch(request);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
     case 'toggleFirewallRule':
         µb.toggleFirewallRule(request);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
     case 'toggleTrustedStatus': {
         const pageStore = µb.pageStoreFromTabId(request.tabId);
@@ -623,12 +577,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'popupPanel',
+vAPI.messaging.listen({ name: 'popupPanel',
     listener: onMessage,
     privileged: true,
 });
@@ -646,7 +597,7 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const retrieveContentScriptParameters = async function(sender, request) {
+async function retrieveContentScriptParameters(sender, request) {
     if ( µb.readyToFilter !== true ) { return; }
     const { tabId, frameId } = sender;
     if ( tabId === undefined || frameId === undefined ) { return; }
@@ -657,26 +608,25 @@ const retrieveContentScriptParameters = async function(sender, request) {
     // A content script may not always be able to successfully look up the
     // effective context, hence in such case we try again to look up here
     // using cached information about embedded frames.
-    if ( frameId !== 0 && request.url.startsWith('about:') ) {
-        request.url = pageStore.getEffectiveFrameURL(sender);
+    if ( frameId !== 0 ) {
+        request.url = frameManager.getEffectiveURL(tabId, frameId);
     }
 
-    const noSpecificCosmeticFiltering =
-        pageStore.shouldApplySpecificCosmeticFilters(frameId) === false;
-    const noGenericCosmeticFiltering =
-        pageStore.shouldApplyGenericCosmeticFilters(frameId) === false;
-
+    const cosmeticFiltering = pageStore.getCosmeticFiltering(frameId);
     const response = {
         collapseBlocked: µb.userSettings.collapseBlocked,
-        noGenericCosmeticFiltering,
-        noSpecificCosmeticFiltering,
+        noGenericCosmeticFiltering: cosmeticFiltering.generic !== true,
+        noSpecificCosmeticFiltering: cosmeticFiltering.specific !== true,
     };
 
     request.tabId = tabId;
     request.frameId = frameId;
     request.hostname = hostnameFromURI(request.url);
     request.domain = domainFromHostname(request.hostname);
-    request.ancestors = pageStore.getFrameAncestorDetails(frameId);
+    request.ancestors = frameManager.getAncestors({ tabId, frameId }).map(a => {
+        a.hostname = hostnameFromURI(a.url);
+        a.domain = domainFromHostname(a.hostname);
+    });
 
     const scf = response.specificCosmeticFilters =
         cosmeticFilteringEngine.retrieveSpecificSelectors(request, response);
@@ -709,10 +659,7 @@ const retrieveContentScriptParameters = async function(sender, request) {
         if ( filters ) {
             scriptletFilteringEngine.toLogger(request, filters);
         }
-        if (
-            noSpecificCosmeticFiltering === false ||
-            noGenericCosmeticFiltering === false
-        ) {
+        if ( cosmeticFiltering.specific || cosmeticFiltering.generic ) {
             vAPI.tabs.executeScript(tabId, {
                 allFrames: false,
                 file: '/js/scriptlets/cosmetic-logger.js',
@@ -724,28 +671,15 @@ const retrieveContentScriptParameters = async function(sender, request) {
     }
 
     return response;
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
-    switch ( request.what ) {
-    case 'retrieveContentScriptParameters':
-        return retrieveContentScriptParameters(
-            sender,
-            request
-        ).then(response => {
-            callback(response);
-        });
-    default:
-        break;
-    }
-
+async function onMessage(request, sender) {
     const pageStore = µb.pageStoreFromTabId(sender.tabId);
 
-    // Sync
-    let response;
-
     switch ( request.what ) {
+    case 'retrieveContentScriptParameters':
+        return retrieveContentScriptParameters(sender, request);
+
     case 'cosmeticFiltersInjected':
         cosmeticFilteringEngine.addToSelectorCache(request);
         break;
@@ -754,8 +688,8 @@ const onMessage = function(request, sender, callback) {
         cosmeticFilteringEngine.disableSurveyor(request);
         break;
 
-    case 'getCollapsibleBlockedRequests':
-        response = {
+    case 'getCollapsibleBlockedRequests': {
+        const response = {
             id: request.id,
             hash: request.hash,
             netSelectorCacheCountMax:
@@ -766,7 +700,8 @@ const onMessage = function(request, sender, callback) {
                 pageStore.getBlockedResources(request, response);
             }
         }
-        break;
+        return response;
+    }
 
     case 'maybeGoodPopup':
         µb.maybeGoodPopup.tabId = sender.tabId;
@@ -802,20 +737,16 @@ const onMessage = function(request, sender, callback) {
     case 'retrieveGenericCosmeticSelectors':
         request.tabId = sender.tabId;
         request.frameId = sender.frameId;
-        response = {
+        return {
             result: cosmeticFilteringEngine.retrieveGenericSelectors(request),
         };
-        break;
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'contentscript',
+vAPI.messaging.listen({ name: 'contentscript',
     listener: onMessage,
 });
 
@@ -832,43 +763,63 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const epickerPassword = self.crypto.randomUUID();
+// Pairing content script with extension page (picker user interface):
+// 1. Content script requests pairing
+// 2. Main process receives request from content script and stores data
+//    required to message back content script directly
+// 3. Extension page (picker user interface) requests pairing
+// 4. Main process receives request from extension page: message back
+//    pending content script that the extension page is paired
+// 5. Content script established direct communication with extension page
+//    using unique one-time pairing password
+// This avoids having to rely on `onload` events to establish communication.
+const contextPairing = {
+    password: '',
+    tabId: 0,
+    frameId: 0,
+    time: 0
+};
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request, sender) {
     switch ( request.what ) {
     // The procedural filterer must be present in case the user wants to
     // type-in custom filters.
-    case 'elementPickerArguments':
-        return vAPI.tabs.executeScript(sender.tabId, {
+    case 'elementPickerArguments': {
+        await vAPI.tabs.executeScript(sender.tabId, {
             allFrames: false,
             file: '/js/contentscript-extra.js',
             frameId: sender.frameId,
             matchAboutBlank: true,
             runAt: 'document_start',
-        }).then(( ) => {
-            callback({
-                target: µb.epickerArgs.target,
-                mouse: µb.epickerArgs.mouse,
-                zap: µb.epickerArgs.zap,
-                eprom: µb.epickerArgs.eprom,
-                pickerURL: vAPI.getURL(
-                    `/web_accessible_resources/epicker-ui.html?secret=${vAPI.warSecret.short()}`
-                ),
-            });
-            µb.epickerArgs.target = '';
         });
-    default:
-        break;
+        const response = {
+            target: µb.epickerArgs.target,
+            mouse: µb.epickerArgs.mouse,
+            zap: µb.epickerArgs.zap,
+            eprom: µb.epickerArgs.eprom,
+            url: `${vAPI.net.getWarURL('epicker-ui.html')}`,
+        };
+        µb.epickerArgs.target = '';
+        return response;
     }
 
-    // Sync
-    let response;
-
-    switch ( request.what ) {
-    case 'elementPickerPassword':
-        response = epickerPassword;
-        break;
+    case 'elementPickerPairing': {
+        const now = Date.now();
+        if ( request.contentScript ) {
+            contextPairing.password = self.crypto.randomUUID();
+            contextPairing.tabId = sender.tabId;
+            contextPairing.frameId = sender.frameId;
+            contextPairing.time = now;
+            return { password: contextPairing.password };
+        }
+        const succeed = (now - contextPairing.time) < 2000;
+        if ( succeed === false ) { return; }
+        browser.tabs.sendMessage(contextPairing.tabId,
+            { what: 'elementPickerPairing', succeed },
+            { frameId: contextPairing.frameId }
+        );
+        return { password: contextPairing.password };
+    }
     case 'elementPickerEprom':
         µb.epickerArgs.eprom = request;
         break;
@@ -876,12 +827,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'elementPicker',
+vAPI.messaging.listen({ name: 'elementPicker',
     listener: onMessage,
 });
 
@@ -898,49 +846,41 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const fromBase64 = function(encoded) {
-    if ( typeof encoded !== 'string' ) {
-        return Promise.resolve(encoded);
-    }
+async function fromBase64(encoded) {
+    if ( typeof encoded !== 'string' ) { return encoded; }
+    const { denseBase64 } = base64Module;
     let u8array;
     try {
         u8array = denseBase64.decode(encoded);
     } catch {
     }
-    return Promise.resolve(u8array !== undefined ? u8array : encoded);
-};
+    return u8array ?? encoded;
+}
 
-const onMessage = function(request, sender, callback) {
+async function onMessage(request) {
     // Cloud storage support is optional.
-    if ( µb.cloudStorageSupported !== true ) {
-        callback();
-        return;
+    if ( µb.cloudStorageSupported !== true ) { return; }
+
+    switch ( request.what ) {
+    case 'cloudGetOptions': {
+        const options = vAPI.cloud.getOptions();
+        options.enabled = µb.userSettings.cloudStorageEnabled === true;
+        return options;
     }
 
-    // Async
-    switch ( request.what ) {
-    case 'cloudGetOptions':
-        vAPI.cloud.getOptions(function(options) {
-            options.enabled = µb.userSettings.cloudStorageEnabled === true;
-            callback(options);
-        });
-        return;
-
     case 'cloudSetOptions':
-        vAPI.cloud.setOptions(request.options, callback);
-        return;
+        return vAPI.cloud.setOptions(request.options);
 
     case 'cloudPull':
-        request.decode = encoded => {
+        request.decode = async encoded => {
             if ( s14e.isSerialized(encoded) ) {
                 return s14e.deserializeAsync(encoded, { thread: true });
             }
             // Legacy decoding: needs to be kept around for the foreseeable future.
+            const { lz4Codec } = lz4Module;
             return lz4Codec.decode(encoded, fromBase64);
         };
-        return vAPI.cloud.pull(request).then(result => {
-            callback(result);
-        });
+        return vAPI.cloud.pull(request);
 
     case 'cloudPush':
         request.encode = data => {
@@ -950,38 +890,17 @@ const onMessage = function(request, sender, callback) {
             };
             return s14e.serializeAsync(data, options);
         };
-        return vAPI.cloud.push(request).then(result => {
-            callback(result);
-        });
+        return vAPI.cloud.push(request);
 
     case 'cloudUsed':
-        return vAPI.cloud.used(request.datakey).then(result => {
-            callback(result);
-        });
-
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
-
-    switch ( request.what ) {
-    // For when cloud storage is disabled.
-    case 'cloudPull':
-        // fallthrough
-    case 'cloudPush':
-        break;
+        return vAPI.cloud.used(request.datakey);
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'cloudWidget',
+vAPI.messaging.listen({ name: 'cloudWidget',
     listener: onMessage,
     privileged: true,
 });
@@ -1000,15 +919,15 @@ vAPI.messaging.listen({
 // >>>>> start of local scope
 
 // Settings
-const getLocalData = async function() {
+async function getLocalData() {
     const data = Object.assign({}, µb.restoreBackupSettings);
     data.storageUsed = await µb.getBytesInUse();
     data.cloudStorageSupported = µb.cloudStorageSupported;
     data.privacySettingsSupported = µb.privacySettingsSupported;
     return data;
-};
+}
 
-const backupUserData = async function() {
+async function backupUserData() {
     const userFilters = await µb.loadUserFilters();
 
     const userData = {
@@ -1036,9 +955,9 @@ const backupUserData = async function() {
     const localData = await getLocalData();
 
     return { localData, userData };
-};
+}
 
-const restoreUserData = async function(request) {
+async function restoreUserData(request) {
     const userData = request.userData;
 
     // https://github.com/LiCybora/NanoDefenderFirefox/issues/196
@@ -1120,11 +1039,11 @@ const restoreUserData = async function(request) {
     }
 
     vAPI.app.restart();
-};
+}
 
 // Remove all stored data but keep global counts, people can become
 // quite attached to numbers
-const resetUserData = async function() {
+async function resetUserData() {
     await Promise.all([
         cacheStorage.clear(),
         vAPI.storage.clear(),
@@ -1133,10 +1052,10 @@ const resetUserData = async function() {
     await µb.saveLocalSettings();
 
     vAPI.app.restart();
-};
+}
 
 // Filter lists
-const prepListEntries = function(entries) {
+function prepListEntries(entries) {
     for ( const k in entries ) {
         if ( Object.hasOwn(entries, k) === false ) { continue; }
         const entry = entries[k];
@@ -1148,9 +1067,9 @@ const prepListEntries = function(entries) {
             entry.supportName = domainFromHostname(hn);
         }
     }
-};
+}
 
-const getLists = async function(callback) {
+async function getLists() {
     const r = {
         autoUpdate: µb.userSettings.autoUpdate,
         available: null,
@@ -1159,7 +1078,7 @@ const getLists = async function(callback) {
         current: µb.availableFilterLists,
         ignoreGenericCosmeticFilters: µb.userSettings.ignoreGenericCosmeticFilters,
         isUpdating: io.isUpdating(),
-        netFilterCount: staticNetFilteringEngine.getFilterCount(),
+        netFilterCount: µb.staticNetFilteringEngine.getFilterCount(),
         parseCosmeticFilters: µb.userSettings.parseAllABPHideFilters,
         suspendUntilListsAreLoaded: µb.userSettings.suspendUntilListsAreLoaded,
         userFiltersPath: µb.userFiltersPath
@@ -1172,19 +1091,20 @@ const getLists = async function(callback) {
     prepListEntries(r.available);
     r.cache = metadata;
     prepListEntries(r.cache);
-    callback(r);
-};
+    return r;
+}
 
 // My filters
 
 // TODO: also return origin of embedded frames?
-const getOriginHints = function() {
+function getOriginHints() {
     const out = new Set();
     for ( const tabId of µb.pageStores.keys() ) {
         if ( tabId === -1 ) { continue; }
-        const tabContext = µb.tabContextManager.lookup(tabId);
-        if ( tabContext === null ) { continue; }
-        let { rootDomain, rootHostname } = tabContext;
+        const topURL = frameManager.getTopURL(tabId);
+        if ( Boolean(topURL) === false ) { continue; }
+        const rootHostname = hostnameFromURI(topURL);
+        const rootDomain = domainFromHostname(rootHostname);
         if ( rootDomain.endsWith('-scheme') ) { continue; }
         const isPunycode = rootHostname.includes('xn--');
         out.add(isPunycode ? punycode.toUnicode(rootDomain) : rootDomain);
@@ -1192,10 +1112,10 @@ const getOriginHints = function() {
         out.add(isPunycode ? punycode.toUnicode(rootHostname) : rootHostname);
     }
     return Array.from(out);
-};
+}
 
 // My rules
-const getRules = function() {
+function getRules() {
     return {
         permanentRules:
             permanentFirewall.toArray().concat(
@@ -1209,9 +1129,9 @@ const getRules = function() {
             ),
         pslSelfie: publicSuffixList.toSelfie?.(),
     };
-};
+}
 
-const modifyRuleset = function(details) {
+function modifyRuleset(details) {
     let swRuleset, hnRuleset, urlRuleset;
     if ( details.permanent ) {
         swRuleset = permanentSwitches;
@@ -1256,10 +1176,10 @@ const modifyRuleset = function(details) {
             urlRuleset.changed = false;
         }
     }
-};
+}
 
 // Support
-const getSupportData = async function() {
+async function getSupportData() {
     const diffArrays = function(modified, original) {
         const modifiedSet = new Set(modified);
         const originalSet = new Set(original);
@@ -1379,7 +1299,7 @@ const getSupportData = async function() {
         [`${vAPI.app.name}`]: `${vAPI.app.version} (MV3 PORT)`,
         [`${browserFamily}`]: `${vAPI.webextFlavor.major}`,
         'filterset (summary)': {
-            network: staticNetFilteringEngine.getFilterCount(),
+            network: µb.staticNetFilteringEngine.getFilterCount(),
             cosmetic: cosmeticFilteringEngine.getFilterCount(),
             scriptlet: scriptletFilteringEngine.getFilterCount(),
             html: htmlFilteringEngine.getFilterCount(),
@@ -1410,39 +1330,30 @@ const getSupportData = async function() {
         'hiddenSettings': modifiedHiddenSettings,
         supportStats: µb.supportStats,
     };
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
     case 'backupUserData':
-        return backupUserData().then(data => {
-            callback(data);
-        });
+        return backupUserData();
 
     case 'getLists':
-        return µb.isReadyPromise.then(( ) => {
-            getLists(callback);
-        });
+        await µb.isReadyPromise;
+        return getLists();
 
     case 'getLocalData':
-        return getLocalData().then(localData => {
-            callback(localData);
-        });
+        return getLocalData();
 
     case 'getSupportData': {
-        getSupportData().then(response => {
-            callback(response);
-        });
-        return;
+        return getSupportData();
     }
 
-    case 'readUserFilters':
-        return µb.loadUserFilters().then(result => {
-            result.enabled = µb.selectedFilterLists.includes(µb.userFiltersPath);
-            result.trusted = µb.isTrustedList(µb.userFiltersPath);
-            callback(result);
-        });
+    case 'readUserFilters': {
+        const result = await µb.loadUserFilters();
+        result.enabled = µb.selectedFilterLists.includes(µb.userFiltersPath);
+        result.trusted = µb.isTrustedList(µb.userFiltersPath);
+        return result;
+    }
 
     case 'writeUserFilters':
         if ( request.enabled ) {
@@ -1456,26 +1367,13 @@ const onMessage = function(request, sender, callback) {
             });
         }
         µb.changeUserSettings('userFiltersTrusted', request.trusted || false);
-        return µb.saveUserFilters(request.content).then(result => {
-            callback(result);
-        });
+        return µb.saveUserFilters(request.content);
 
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
-
-    switch ( request.what ) {
     case 'dashboardConfig':
-        response = {
-            noDashboard: µb.noDashboard,
-        };
-        break;
+        return { noDashboard: µb.noDashboard };
 
-    case 'getAutoCompleteDetails':
-        response = {};
+    case 'getAutoCompleteDetails': {
+        const response = {};
         if ( (request.hintUpdateToken || 0) === 0 ) {
             response.redirectResources = redirectEngine.getResourceDetails();
             response.preparseDirectiveEnv = vAPI.webextFlavor.env.slice();
@@ -1485,18 +1383,17 @@ const onMessage = function(request, sender, callback) {
             response.originHints = getOriginHints();
             response.hintUpdateToken = µb.pageStoresToken;
         }
-        break;
+        return response;
+    }
 
     case 'getRules':
-        response = getRules();
-        break;
+        return getRules();
 
     case 'modifyRuleset':
         // https://github.com/chrisaljoudi/uBlock/issues/772
         cosmeticFilteringEngine.removeFromSelectorCache('*');
         modifyRuleset(request);
-        response = getRules();
-        break;
+        return getRules();
 
     case 'supportUpdateNow': {
         const { assetKeys } = request;
@@ -1519,12 +1416,11 @@ const onMessage = function(request, sender, callback) {
     }
 
     case 'readHiddenSettings':
-        response = {
+        return {
             'default': µb.hiddenSettingsDefault,
             'admin': µb.hiddenSettingsAdmin,
             'current': µb.hiddenSettings,
         };
-        break;
 
     case 'restoreUserData':
         restoreUserData(request);
@@ -1545,12 +1441,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'dashboard',
+vAPI.messaging.listen({ name: 'dashboard',
     listener: onMessage,
     privileged: true,
 });
@@ -1571,7 +1464,7 @@ vAPI.messaging.listen({
 const extensionOriginURL = vAPI.getURL('');
 const documentBlockedURL = vAPI.getURL('document-blocked.html');
 
-const getLoggerData = async function(details, activeTabId, callback) {
+async function getLoggerData(details, activeTabId) {
     const response = {
         activeTabId,
         colorBlind: µb.userSettings.colorBlindFriendly,
@@ -1615,10 +1508,10 @@ const getLoggerData = async function(details, activeTabId, callback) {
             }));
         }
     }
-    callback(response);
-};
+    return response;
+}
 
-const getURLFilteringData = function(details) {
+function getURLFilteringData(details) {
     const colors = {};
     const response = {
         dirty: false,
@@ -1649,38 +1542,25 @@ const getURLFilteringData = function(details) {
         response.dirty = colorEntry.own !== pown || colorEntry.r !== puf.r;
     }
     return response;
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
-    case 'readAll':
+    case 'readAll': {
         if ( logger.ownerId !== undefined && logger.ownerId !== request.ownerId ) {
-            return callback({ unavailable: true });
+            return { unavailable: true };
         }
-        vAPI.tabs.getCurrent().then(tab => {
-            getLoggerData(request, tab && tab.id, callback);
-        });
-        return;
+        const tab = await vAPI.tabs.getCurrent();
+        return getLoggerData(request, tab && tab.id);
+    }
 
-    case 'toggleInMemoryFilter': {
-        const promise = µb.hasInMemoryFilter(request.filter)
+    case 'toggleInMemoryFilter':
+        return µb.hasInMemoryFilter(request.filter)
             ? µb.removeInMemoryFilter(request.filter)
             : µb.addInMemoryFilter(request.filter);
-        promise.then(status => { callback(status); });
-        return;
-    }
-    default:
-        break;
-    }
 
-    // Sync
-    let response;
-
-    switch ( request.what ) {
     case 'hasInMemoryFilter':
-        response = µb.hasInMemoryFilter(request.filter);
-        break;
+        return µb.hasInMemoryFilter(request.filter);
 
     case 'releaseView':
         if ( request.ownerId !== logger.ownerId ) { break; }
@@ -1688,8 +1568,8 @@ const onMessage = function(request, sender, callback) {
         µb.clearInMemoryFilters();
         break;
 
-    case 'saveURLFilteringRules':
-        response = permanentURLFiltering.copyRules(
+    case 'saveURLFilteringRules': {
+        const response = permanentURLFiltering.copyRules(
             sessionURLFiltering,
             request.context,
             request.urls,
@@ -1698,25 +1578,22 @@ const onMessage = function(request, sender, callback) {
         if ( response ) {
             µb.savePermanentURLFilteringRules();
         }
-        break;
+        return response;
+    }
 
     case 'setURLFilteringRule':
         µb.toggleURLFilteringRule(request);
         break;
 
     case 'getURLFilteringData':
-        response = getURLFilteringData(request);
-        break;
+        return getURLFilteringData(request);
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'loggerUI',
+vAPI.messaging.listen({ name: 'loggerUI',
     listener: onMessage,
     privileged: true,
 });
@@ -1734,40 +1611,27 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const onMessage = (request, sender, callback) => {
-    // Async
-    switch ( request.what ) {
-    default:
-        break;
-    }
-    // Sync
-    let response;
+async function onMessage(request, sender) {
     switch ( request.what ) {
     case 'getInspectorArgs': {
         const bc = new globalThis.BroadcastChannel('contentInspectorChannel');
         bc.postMessage({
             what: 'contentInspectorChannel',
-            tabId: sender.tabId || 0,
-            frameId: sender.frameId || 0,
+            tabId: sender.tabId ?? 0,
+            frameId: sender.frameId ?? 0,
         });
-        response = {
-            inspectorURL: vAPI.getURL(
-                `/web_accessible_resources/dom-inspector.html?secret=${vAPI.warSecret.short()}`
-            ),
+        return {
+            url: `${vAPI.net.getWarURL('dom-inspector.html')}`,
         };
-        break;
     }
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'domInspectorContent',
+vAPI.messaging.listen({ name: 'domInspectorContent',
     listener: onMessage,
-    privileged: false,
+    rivileged: false,
 });
 
 // <<<<< end of local scope
@@ -1783,17 +1647,8 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const onMessage = function(request, sender, callback) {
-    const tabId = sender.tabId || 0;
-
-    // Async
-    switch ( request.what ) {
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
+async function onMessage(request, sender) {
+    const tabId = sender.tabId ?? 0;
 
     switch ( request.what ) {
     case 'closeThisTab':
@@ -1807,12 +1662,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'documentBlocked',
+vAPI.messaging.listen({ name: 'documentBlocked',
     listener: onMessage,
     privileged: true,
 });
@@ -1830,45 +1682,37 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
-    case 'purgeAllCaches':
-        µb.getBytesInUse().then(bytesInUseBefore =>
-            io.remove(/./).then(( ) =>
-                µb.getBytesInUse().then(bytesInUseAfter => {
-                    callback([
-                        `Storage used before: ${µb.formatCount(bytesInUseBefore)}B`,
-                        `Storage used after: ${µb.formatCount(bytesInUseAfter)}B`,
-                    ].join('\n'));
-                })
-            )
-        );
-        return;
+    case 'purgeAllCaches': {
+        const bytesInUseBefore = await µb.getBytesInUse();
+        await io.remove(/./);
+        const bytesInUseAfter = await µb.getBytesInUse();
+        return [
+            `Storage used before: ${µb.formatCount(bytesInUseBefore)}B`,
+            `Storage used after: ${µb.formatCount(bytesInUseAfter)}B`,
+        ].join('\n');
+    }
 
-    case 'snfeBenchmark':
-        (module => {
-            module.benchmarkStaticNetFiltering({ redirectEngine }).then(result => {
-                callback(result);
-            });
-        })(benchmarksModule);
-        return;
+    case 'snfeBenchmark': {
+        const module = benchmarksModule;
+        return module.benchmarkStaticNetFiltering({ redirectEngine });
+    }
 
-    case 'cfeBenchmark':
-        (module => {
-            module.benchmarkCosmeticFiltering().then(result => {
-                callback(result);
-            });
-        })(benchmarksModule);
-        return;
+    case 'snfeOutcome': {
+        const module = benchmarksModule;
+        return module.benchmarkStaticNetFilteringOutcome();
+    }
 
-    case 'sfeBenchmark':
-        (module => {
-            module.benchmarkScriptletFiltering().then(result => {
-                callback(result);
-            });
-        })(benchmarksModule);
-        return;
+    case 'cfeBenchmark': {
+        const module = benchmarksModule;
+        return module.benchmarkCosmeticFiltering();
+    }
+
+    case 'sfeBenchmark': {
+        const module = benchmarksModule;
+        return module.benchmarkScriptletFiltering();
+    }
 
     case 'snfeToDNR': {
         const listPromises = [];
@@ -1895,49 +1739,31 @@ const onMessage = function(request, sender, callback) {
             ),
             env: vAPI.webextFlavor.env,
         };
-        (new Promise(r=>r(staticDnrFilteringModule))).then(module => {
-            const t0 = Date.now();
-            module.dnrRulesetFromRawLists(listPromises, options).then(dnrdata => {
-                dnrdata.listNames = listNames;
-                dnrdata.runtime = Date.now() - t0;
-                callback(s14e.serialize(dnrdata));
-            })
-        }).catch(reason => {
-            callback(reason);
-        });
-        return;
-    }
-    default:
-        break;
+        const module = staticDnrFilteringModule;
+        const t0 = Date.now();
+        const dnrdata = await module.dnrRulesetFromRawLists(listPromises, options);
+        dnrdata.listNames = listNames;
+        dnrdata.runtime = Date.now() - t0;
+        return s14e.serialize(dnrdata);
     }
 
-    // Sync
-    let response;
-
-    switch ( request.what ) {
     case 'snfeDump':
-        response = staticNetFilteringEngine.dump();
-        break;
+        return µb.staticNetFilteringEngine.dump();
 
     case 'snfeQuery':
-        response = staticNetFilteringEngine.test(
+        return µb.staticNetFilteringEngine.test(
             Object.assign({ redirectEngine }, request.query)
         );
-        break;
 
     case 'cfeDump':
-        response = cosmeticFilteringEngine.dump();
-        break;
+        return cosmeticFilteringEngine.dump();
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'devTools',
+vAPI.messaging.listen({ name: 'devTools',
     listener: onMessage,
     privileged: true,
 });
@@ -1955,7 +1781,7 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const logCosmeticFilters = function(tabId, details) {
+function logCosmeticFilters(tabId, details) {
     if ( logger.enabled === false ) { return; }
 
     const filter = { source: 'cosmetic', raw: '' };
@@ -1970,15 +1796,11 @@ const logCosmeticFilters = function(tabId, details) {
         filter.raw = selector;
         fctxt.toLogger();
     }
-};
+}
 
-const logCSPViolations = function(pageStore, request) {
-    if ( logger.enabled === false || pageStore === null ) {
-        return false;
-    }
-    if ( request.violations.length === 0 ) {
-        return true;
-    }
+function logCSPViolations(pageStore, request) {
+    if ( pageStore === null ) { return false; }
+    if ( request.violations.length === 0 ) { return false; }
 
     const fctxt = µb.filteringContext.duplicate();
     fctxt.fromTabId(pageStore.tabId)
@@ -1991,7 +1813,7 @@ const logCSPViolations = function(pageStore, request) {
         cspData = new Map();
 
         const staticDirectives =
-            staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
+            µb.staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
         if ( staticDirectives !== undefined ) {
             for ( const directive of staticDirectives ) {
                 if ( directive.result !== 1 ) { continue; }
@@ -2009,6 +1831,7 @@ const logCSPViolations = function(pageStore, request) {
         fctxt.filter = undefined;
         if ( pageStore.filterScripting(fctxt, false) === 1 ) {
             cspData.set(µb.hiddenSettings.noScriptingCSP, fctxt.filter);
+            pageStore.journalAddRequest(fctxt, 1);
         }
     
         fctxt.type = 'inline-font';
@@ -2044,7 +1867,7 @@ const logCSPViolations = function(pageStore, request) {
     }
 
     return true;
-};
+}
 
 logCSPViolations.policyDirectiveToTypeMap = new Map([
     [ 'img-src', 'image' ],
@@ -2061,18 +1884,9 @@ logCSPViolations.policyDirectiveToTypeMap = new Map([
     [ 'style-src-elem', 'stylesheet' ],
 ]);
 
-const onMessage = function(request, sender, callback) {
-    const tabId = sender.tabId || 0;
+async function onMessage(request, sender) {
+    const tabId = sender.tabId ?? 0;
     const pageStore = µb.pageStoreFromTabId(tabId);
-
-    // Async
-    switch ( request.what ) {
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
 
     switch ( request.what ) {
     case 'inlinescriptFound':
@@ -2093,13 +1907,11 @@ const onMessage = function(request, sender, callback) {
         break;
 
     case 'securityPolicyViolation':
-        response = logCSPViolations(pageStore, request);
-        break;
+        return logCSPViolations(pageStore, request);
 
     case 'temporarilyAllowLargeMediaElement':
-        if ( pageStore !== null ) {
-            pageStore.allowLargeMediaElementsUntil = Date.now() + 5000;
-        }
+        if ( pageStore === null ) { break; }
+        pageStore.allowLargeMediaElementsUntil = Date.now() + 5000;
         break;
 
     case 'subscribeTo': {
@@ -2136,12 +1948,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'scriptlets',
+vAPI.messaging.listen({ name: 'scriptlets',
     listener: onMessage,
 });
 

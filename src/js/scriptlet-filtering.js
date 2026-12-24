@@ -66,17 +66,10 @@ function topFrameRulesMatcher(rules) {
         } catch {
         }
     }
-    const hostname = topurl.hostname;
-    let pos = 0;
-    do {
-        const value = rules.get(hostname.slice(pos));
-        if ( typeof value === 'boolean' ) { return value; }
-        pos = hostname.indexOf('.', pos) + 1;
-    } while ( pos !== 0 );
-    return rules.get('*') === true;
+    return rules.has(topurl.hostname);
 }
 
-export function initCommChannel(name) {
+function initCommChannel(name) {
     if ( self.uBO_bcSecret ) { return; }
     try {
         const bcSecret = new self.BroadcastChannel(name);
@@ -88,7 +81,8 @@ export function initCommChannel(name) {
                 bcSecret.postMessage('iamready!');
                 break;
             case 'object':
-                if ( self.vAPI && self.vAPI.messaging ) {
+                if ( msg.what !== 'messageToLogger') { break; }
+                if ( self.vAPI?.messaging ) {
                     self.vAPI.messaging.send('contentscript', msg);
                 } else {
                     console.log(`[uBO][${msg.type}]${msg.text}`);
@@ -105,13 +99,10 @@ export function initCommChannel(name) {
 function assembleIsolatedWorldWrapper(isolatedCode, options) {
     const code = [ '(function uBO_isolatedWorldScriptlets() {' ];
     code.push(`const $SCRIPTLET_GLOBALS$ = ${JSON.stringify(options.scriptletGlobals ?? {})};`);
-    // ublock-mv3: initCommChannel runs in isolated world instead of user_script
-    /*
     if ( options.scriptletGlobals?.bcSecret ) {
         code.push(initCommChannel.toString());
         code.push(`initCommChannel(${JSON.stringify(options.scriptletGlobals.bcSecret)});`);
     }
-    */
     if ( options.debug ) { code.push('debugger;'); }
     code.push(isolatedCode ?? '');
     code.push('})();');
@@ -132,13 +123,12 @@ function assembleMainWorldWrapper(mainCode, options) {
 export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
     constructor() {
         super();
-        this.warOrigin = vAPI.getURL('/web_accessible_resources');
-        this.warSecret = vAPI.warSecret.long();
         this.isDevBuild = undefined;
         this.logLevel = 1;
     }
 
     async start() {
+        // uBO-mv3: no top-level await in service workers
         [
             templateBegin,
             templateCore,
@@ -158,7 +148,6 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
 
     reset() {
         super.reset();
-        this.warSecret = vAPI.warSecret.long(this.warSecret);
         scripting.reset();
         makeScriptlets.resetAll();
     }
@@ -193,7 +182,7 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
         const hostname = hostnameFromURI(url);
         const domain = domainFromHostname(hostname);
         const map = this.scriptletDB.retrieveOne(hostname, domain);
-        makeScriptlets.reset();
+        makeScriptlets.resetFramework();
         for ( const [ rawargs, details ] of map ) {
             details.args = JSON.parse(rawargs);
             details.trustedSource = true;
@@ -235,9 +224,10 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             scriptletGlobals.bcSecret = vAPI.generateSecret(3);
             scriptletGlobals.logLevel = this.logLevel;
         }
-        if ( result.ISOLATED ) {
+        // uBO-mv3: main world scriptlets also need the comm channel to log
+        if ( result.ISOLATED || result.MAIN && scriptletGlobals.bcSecret ) {
             out.debug = µb.hiddenSettings.debugIsolatedScriptlets;
-            out.isolatedCode = assembleIsolatedWorldWrapper(result.ISOLATED.code, out);
+            out.isolatedCode = assembleIsolatedWorldWrapper(result.ISOLATED?.code, out);
         }
         if ( result.MAIN ) {
             out.debug = µb.hiddenSettings.debugMainScriptlets;
@@ -252,14 +242,16 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             JSON.stringify(Array.from(trustedSiteMatcher.data).filter(a => a[0] !== '#')),
             ')) ) { return; }',
         ];
-        const topFrameRules = sessionFirewall.export1stPartyRules().filter(a =>
-            a[1] !== 'behind-the-scene'
-        );
-        if ( topFrameRules?.length ) {
-            earlyBailoutCode.push(
-                topFrameRulesMatcher.toString(),
-                `if ( topFrameRulesMatcher(new Map(${JSON.stringify(topFrameRules)})) ) { return; }`,
+        if ( µb.userSettings.advancedUserEnabled ) {
+            const topFrameRules = sessionFirewall.export1stPartyRules().filter(a =>
+                a[1] !== 'behind-the-scene'
             );
+            if ( topFrameRules?.length ) {
+                earlyBailoutCode.push(
+                    topFrameRulesMatcher.toString(),
+                    `if ( topFrameRulesMatcher(new Set(${JSON.stringify(topFrameRules)})) ) { return; }`,
+                );
+            }
         }
         out.earlyBailoutCode = earlyBailoutCode.join('\n');
         return out;
